@@ -1,9 +1,0 @@
-.terraform/
-*.tfstate
-*.tfstate.*
-*.tfplan
-crash.log
-crash.*.log
-environments/dev/dev-secrets.auto.tfvarsadmin_password = "Devopsadmin@7567"
-environments/qa/qa-secrets.auto.tfvarsadmin_password = "Devopsadmin@7567"
-environments/prod/prod-secrets.auto.tfvarsadmin_password = "Devopsadmin@7567"
