@@ -1,0 +1,237 @@
+trigger: none
+pr: none
+
+parameters:
+  - name: environment
+    displayName: Environment to deploy
+    type: string
+    default: dev
+    values:
+      - dev
+      - qa
+      - prod
+
+variables:
+  - group: nextops-terraform-secrets
+  - name: terraformVersion
+    value: '1.17.3'
+  - name: tflintVersion
+    value: '0.66.0'
+
+stages:
+  - stage: Scan
+    displayName: Scan Terraform
+    jobs:
+      - job: ScanIaC
+        pool:
+          vmImage: ubuntu-24.04
+        steps:
+          - checkout: self
+          - bash: |
+              set -euo pipefail
+              terraform_zip="$(Agent.TempDirectory)/terraform.zip"
+              curl -fsSLo "$terraform_zip" \
+                "https://releases.hashicorp.com/terraform/$(terraformVersion)/terraform_$(terraformVersion)_linux_amd64.zip"
+              sudo unzip -o "$terraform_zip" -d /usr/local/bin
+
+              tflint_zip="$(Agent.TempDirectory)/tflint.zip"
+              curl -fsSLo "$tflint_zip" \
+                "https://github.com/terraform-linters/tflint/releases/download/v$(tflintVersion)/tflint_linux_amd64.zip"
+              sudo unzip -o "$tflint_zip" -d /usr/local/bin tflint
+              sudo chmod +x /usr/local/bin/tflint
+            displayName: Install Terraform and TFLint
+
+          - bash: |
+              set +e
+              infra="$(Build.SourcesDirectory)/nextops-infra"
+              failures=()
+
+              docker run --rm -v "$infra:/src:ro" bridgecrew/checkov:3.4.15 \
+                -d /src --framework terraform
+              result=$?
+              if [ "$result" -ne 0 ]; then failures+=("Checkov"); fi
+
+              docker run --rm -v "$infra:/src:ro" checkmarx/kics:v2.2.3 \
+                scan -p /src --no-progress --fail-on critical,high
+              result=$?
+              if [ "$result" -ne 0 ]; then failures+=("KICS"); fi
+
+              docker run --rm -v "$infra:/src:ro" aquasec/trivy:0.77.0 \
+                config --scanners misconfig,secret --exit-code 1 \
+                --severity HIGH,CRITICAL /src
+              result=$?
+              if [ "$result" -ne 0 ]; then failures+=("Trivy"); fi
+
+              terraform fmt -check -recursive "$infra"
+              result=$?
+              if [ "$result" -ne 0 ]; then failures+=("terraform fmt"); fi
+
+              cd "$infra"
+              tflint --init
+              result=$?
+              if [ "$result" -ne 0 ]; then failures+=("TFLint initialization"); fi
+              tflint --recursive --minimum-failure-severity=error
+              result=$?
+              if [ "$result" -ne 0 ]; then failures+=("TFLint"); fi
+
+              if [ "${#failures[@]}" -ne 0 ]; then
+                printf 'Checks failed: %s\n' "${failures[*]}"
+                exit 1
+              fi
+            displayName: Run security scanners and lint
+
+  - stage: Init
+    displayName: Terraform init
+    dependsOn: Scan
+    jobs:
+      - job: InitTerraform
+        pool:
+          vmImage: ubuntu-24.04
+        steps:
+          - checkout: self
+          - bash: |
+              set -euo pipefail
+              terraform_zip="$(Agent.TempDirectory)/terraform.zip"
+              curl -fsSLo "$terraform_zip" \
+                "https://releases.hashicorp.com/terraform/$(terraformVersion)/terraform_$(terraformVersion)_linux_amd64.zip"
+              sudo unzip -o "$terraform_zip" -d /usr/local/bin
+            displayName: Install Terraform
+          - task: AzureCLI@2
+            displayName: Initialize selected environment
+            inputs:
+              azureSubscription: 'vistaraTechnologies/Nextops'
+              scriptType: bash
+              scriptLocation: inlineScript
+              addSpnToEnvironment: true
+              inlineScript: |
+                set -euo pipefail
+                export ARM_CLIENT_ID="$servicePrincipalId"
+                export ARM_TENANT_ID="$tenantId"
+                export ARM_SUBSCRIPTION_ID="$(az account show --query id -o tsv)"
+                export ARM_USE_CLI=false
+                if [ -n "${idToken:-}" ]; then
+                  export ARM_USE_OIDC=true
+                  export ARM_OIDC_TOKEN="$idToken"
+                else
+                  export ARM_CLIENT_SECRET="$servicePrincipalKey"
+                fi
+
+                env_dir="$(Build.SourcesDirectory)/nextops-infra/environments/${{ parameters.environment }}"
+                terraform -chdir="$env_dir" init -input=false \
+                  -backend-config=use_azuread_auth=true
+                terraform -chdir="$env_dir" validate -no-color
+
+  - stage: Plan
+    displayName: Terraform plan
+    dependsOn: Init
+    jobs:
+      - job: PlanTerraform
+        pool:
+          vmImage: ubuntu-24.04
+        steps:
+          - checkout: self
+          - bash: |
+              set -euo pipefail
+              terraform_zip="$(Agent.TempDirectory)/terraform.zip"
+              curl -fsSLo "$terraform_zip" \
+                "https://releases.hashicorp.com/terraform/$(terraformVersion)/terraform_$(terraformVersion)_linux_amd64.zip"
+              sudo unzip -o "$terraform_zip" -d /usr/local/bin
+            displayName: Install Terraform
+          - task: AzureCLI@2
+            displayName: Create and policy-check plan
+            inputs:
+              azureSubscription: 'vistaraTechnologies/Nextops'
+              scriptType: bash
+              scriptLocation: inlineScript
+              addSpnToEnvironment: true
+              inlineScript: |
+                set -euo pipefail
+                export ARM_CLIENT_ID="$servicePrincipalId"
+                export ARM_TENANT_ID="$tenantId"
+                export ARM_SUBSCRIPTION_ID="$(az account show --query id -o tsv)"
+                export ARM_USE_CLI=false
+                if [ -n "${idToken:-}" ]; then
+                  export ARM_USE_OIDC=true
+                  export ARM_OIDC_TOKEN="$idToken"
+                else
+                  export ARM_CLIENT_SECRET="$servicePrincipalKey"
+                fi
+
+                infra="$(Build.SourcesDirectory)/nextops-infra"
+                env_dir="$infra/environments/${{ parameters.environment }}"
+                plan_dir="$(Build.ArtifactStagingDirectory)/terraform-plan"
+                plan_file="$plan_dir/terraform.tfplan"
+                plan_json="$(Agent.TempDirectory)/terraform-plan.json"
+                mkdir -p "$plan_dir"
+                trap 'rm -f "$plan_json"' EXIT
+
+                terraform -chdir="$env_dir" init -input=false \
+                  -backend-config=use_azuread_auth=true
+                terraform -chdir="$env_dir" plan -input=false -no-color \
+                  -out="$plan_file"
+                terraform -chdir="$env_dir" show -json "$plan_file" > "$plan_json"
+                docker run --rm \
+                  -v "$plan_json:/input/terraform-plan.json:ro" \
+                  -v "$infra/policies:/policy:ro" \
+                  openpolicyagent/conftest:v0.71.1 \
+                  test --policy /policy /input/terraform-plan.json
+            env:
+              TF_VAR_admin_password: $(terraformAdminPassword)
+
+          - task: PublishPipelineArtifact@1
+            displayName: Publish Terraform plan
+            inputs:
+              targetPath: '$(Build.ArtifactStagingDirectory)/terraform-plan'
+              artifact: terraform-plan
+              publishLocation: pipeline
+
+  - stage: Apply
+    displayName: Terraform apply
+    dependsOn: Plan
+    condition: succeeded()
+    jobs:
+      - deployment: ApplyTerraform
+        environment: ${{ parameters.environment }}
+        pool:
+          vmImage: ubuntu-24.04
+        strategy:
+          runOnce:
+            deploy:
+              steps:
+                - checkout: self
+                - download: current
+                  artifact: terraform-plan
+                - bash: |
+                    set -euo pipefail
+                    terraform_zip="$(Agent.TempDirectory)/terraform.zip"
+                    curl -fsSLo "$terraform_zip" \
+                      "https://releases.hashicorp.com/terraform/$(terraformVersion)/terraform_$(terraformVersion)_linux_amd64.zip"
+                    sudo unzip -o "$terraform_zip" -d /usr/local/bin
+                  displayName: Install Terraform
+                - task: AzureCLI@2
+                  displayName: Apply reviewed plan
+                  inputs:
+                    azureSubscription: 'vistaraTechnologies/Nextops'
+                    scriptType: bash
+                    scriptLocation: inlineScript
+                    addSpnToEnvironment: true
+                    inlineScript: |
+                      set -euo pipefail
+                      export ARM_CLIENT_ID="$servicePrincipalId"
+                      export ARM_TENANT_ID="$tenantId"
+                      export ARM_SUBSCRIPTION_ID="$(az account show --query id -o tsv)"
+                      export ARM_USE_CLI=false
+                      if [ -n "${idToken:-}" ]; then
+                        export ARM_USE_OIDC=true
+                        export ARM_OIDC_TOKEN="$idToken"
+                      else
+                        export ARM_CLIENT_SECRET="$servicePrincipalKey"
+                      fi
+
+                      env_dir="$(Build.SourcesDirectory)/nextops-infra/environments/${{ parameters.environment }}"
+                      plan_file="$(Pipeline.Workspace)/terraform-plan/terraform.tfplan"
+                      terraform -chdir="$env_dir" init -input=false \
+                        -backend-config=use_azuread_auth=true
+                      terraform -chdir="$env_dir" apply -input=false "$plan_file"
+                  env:
+                    TF_VAR_admin_password: $(terraformAdminPassword)
